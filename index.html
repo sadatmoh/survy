@@ -1,0 +1,196 @@
+<!DOCTYPE html>
+<html lang="ar" dir="rtl">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1,maximum-scale=1,viewport-fit=cover">
+<title>قياس الأراضي</title>
+<style>
+:root{color-scheme:dark}
+*{box-sizing:border-box;margin:0;padding:0}
+html,body{height:100%;overflow:hidden;background:#1b2229;color:#e8edf0;font:15px Tahoma,Arial,sans-serif}
+body{display:flex;flex-direction:column;padding:env(safe-area-inset-top) 0 env(safe-area-inset-bottom)}
+#st,#info{padding:6px 10px;background:#27313a;min-height:30px}
+#info{color:#ffd45c}
+#wrap{flex:1;position:relative;min-height:0}
+canvas{position:absolute;inset:0;width:100%;height:100%;touch-action:none}
+#bar{display:grid;grid-template-columns:repeat(4,1fr);gap:4px;padding:6px;background:#27313a}
+button{font:inherit;padding:11px 2px;border:1px solid #526270;border-radius:4px;background:#34414c;color:#fff}
+button.main{grid-column:span 2;background:#147a55;font-weight:bold}
+button:disabled{opacity:.4}
+</style>
+</head>
+<body>
+<div id="st">اضغط «تشغيل» ووافق على إذن الموقع</div>
+<div id="wrap"><canvas id="c"></canvas></div>
+<div id="info">لا توجد نقاط</div>
+<div id="bar">
+<button class="main" id="go">تشغيل</button>
+<button class="main" id="add" disabled>إضافة نقطة</button>
+<button id="end">إنهاء القياس</button>
+<button id="stake">توقيع النقاط</button>
+<button id="undo">تراجع</button>
+<button id="new">جديد</button>
+<button id="follow">تمركز</button>
+<button id="zi">تكبير +</button>
+<button id="zo">تصغير −</button>
+<button id="csv">حفظ CSV</button>
+</div>
+<script>
+const $=id=>document.getElementById(id),cv=$('c'),g=cv.getContext('2d');
+let origin=null,me=null,kal=null,acc=99,heading=null,pts=[],closed=false,target=null;
+let scale=10,view={x:0,y:0},follow=true,sampling=null,shake=0,motionOK=false,g0=9.8,started=false,moveCount=0;
+
+const toXY=(lat,lon)=>({x:(lon-origin.lon)*111320*Math.cos(origin.lat*Math.PI/180),y:(lat-origin.lat)*110900});
+const toLL=p=>({lat:origin.lat+p.y/110900,lon:origin.lon+p.x/(111320*Math.cos(origin.lat*Math.PI/180))});
+const dist=(a,b)=>Math.hypot(a.x-b.x,a.y-b.y);
+function save(){try{localStorage.setItem('survey_points',JSON.stringify({origin,pts,closed}))}catch(e){}}
+try{const s=JSON.parse(localStorage.getItem('survey_points'));if(s&&s.origin){origin=s.origin;pts=s.pts;closed=s.closed}}catch(e){}
+
+function onFix(p){
+  const c=p.coords;acc=c.accuracy;
+  if(!origin)origin={lat:c.latitude,lon:c.longitude};
+  const z=toXY(c.latitude,c.longitude);
+  if(acc>20){status('إشارة ضعيفة ±'+acc.toFixed(0)+' م، انتظر في مكان مكشوف');return}
+  if(sampling)sampling.push({x:z.x,y:z.y,w:1/(acc*acc)});
+  // هل الشخص ماشي؟
+  let moving;
+  if(motionOK)moving=shake>0.7;
+  else moving=(c.speed||0)>0.5;
+  const R=acc*acc,t=p.timestamp;
+  if(!kal){kal={x:z.x,y:z.y,P:R,t};me={x:z.x,y:z.y}}
+  else{
+    const dt=Math.min(Math.max((t-kal.t)/1000,.2),5);kal.t=t;
+    kal.P+=(moving?2.5:0.05)*dt;
+    // تقليل تأثير القفزات المفاجئة
+    const jump=dist(z,kal),r=jump>Math.max(3,acc*1.5)?R*9:R;
+    const K=kal.P/(kal.P+r);
+    kal.x+=K*(z.x-kal.x);kal.y+=K*(z.y-kal.y);kal.P*=1-K;
+    const off=dist(kal,me);
+    moveCount=off>Math.max(2,acc*.6)?moveCount+1:0;
+    if(moving||moveCount>=4)me={x:kal.x,y:kal.y};
+  }
+  $('add').disabled=!!sampling;
+  status('الدقة ±'+acc.toFixed(1)+' م | '+(moving?'تتحرك':'ثابت')+(heading!=null?' | '+Math.round(heading)+'°':''));
+  if(follow)view={...me};
+  info();draw();
+}
+const status=t=>$('st').textContent=t;
+
+function info(){
+  let s=pts.length?'النقاط: '+pts.length:'لا توجد نقاط';
+  if(me&&pts.length&&!closed)s+=' | من آخر نقطة: '+dist(pts[pts.length-1],me).toFixed(2)+' م';
+  if(closed){
+    let a=0,per=0;
+    pts.forEach((p,i)=>{const q=pts[(i+1)%pts.length];a+=p.x*q.y-q.x*p.y;per+=dist(p,q)});
+    a=Math.abs(a)/2;
+    let sahm=a/(4200.83/576);const f=Math.floor(sahm/576);sahm-=f*576;const k=Math.floor(sahm/24);
+    s='المساحة '+a.toFixed(1)+' م² = '+f+' فدان '+k+' قيراط '+(sahm-k*24).toFixed(1)+' سهم | المحيط '+per.toFixed(1)+' م';
+  }
+  if(target&&me){
+    const d=dist(me,target),b=(Math.atan2(target.x-me.x,target.y-me.y)*180/Math.PI+360)%360;
+    let dir='اتجاه '+Math.round(b)+'°';
+    if(heading!=null){const r=Math.round((b-heading+540)%360-180);dir=Math.abs(r)<10?'للأمام':(r>0?'لف يمين ':'لف شمال ')+Math.abs(r)+'°'}
+    s='التوقيع: '+d.toFixed(2)+' م، '+dir+(d<=Math.max(1,acc)?' — أنت داخل حدود دقة الموبايل':'');
+  }
+  $('info').textContent=s;
+}
+
+function draw(){
+  const d=devicePixelRatio||1,W=cv.clientWidth,H=cv.clientHeight;
+  cv.width=W*d;cv.height=H*d;g.setTransform(d,0,0,d,0,0);
+  const S=p=>[W/2+(p.x-view.x)*scale,H/2-(p.y-view.y)*scale];
+  const step=[1,2,5,10,20,50,100,200,500].find(v=>v*scale>=35)||1000;
+  g.lineWidth=1;g.strokeStyle='#2d3943';g.beginPath();
+  for(let x=Math.floor((view.x-W/2/scale)/step)*step;x<view.x+W/2/scale;x+=step){const X=S({x,y:0})[0];g.moveTo(X,0);g.lineTo(X,H)}
+  for(let y=Math.floor((view.y-H/2/scale)/step)*step;y<view.y+H/2/scale;y+=step){const Y=S({x:0,y})[1];g.moveTo(0,Y);g.lineTo(W,Y)}
+  g.stroke();
+  g.font='bold 13px Tahoma';g.textAlign='center';g.fillStyle='#9fb0bd';g.fillText('المربع = '+step+' م',W-60,18);g.fillText('N ↑',22,18);
+  function line(a,b,color,dash){
+    const A=S(a),B=S(b);g.strokeStyle=color;g.lineWidth=2;g.setLineDash(dash?[6,5]:[]);
+    g.beginPath();g.moveTo(...A);g.lineTo(...B);g.stroke();g.setLineDash([]);
+    g.fillStyle=color;g.fillText(dist(a,b).toFixed(2)+' م',(A[0]+B[0])/2,(A[1]+B[1])/2-6);
+  }
+  for(let i=1;i<pts.length;i++)line(pts[i-1],pts[i],'#5be3a0');
+  if(closed)line(pts[pts.length-1],pts[0],'#5be3a0');
+  else if(me&&pts.length)line(pts[pts.length-1],me,'#ffffff',true);
+  if(me&&target)line(me,target,'#ffd45c',true);
+  pts.forEach((p,i)=>{const[X,Y]=S(p);g.fillStyle='#ffd45c';g.fillRect(X-4,Y-4,8,8);g.fillText(i+1,X+11,Y+14)});
+  if(me){
+    const[X,Y]=S(me);
+    g.strokeStyle='#4db5ff55';g.beginPath();g.arc(X,Y,acc*scale,0,7);g.stroke();
+    g.fillStyle='#ff5a5a';g.beginPath();g.arc(X,Y,5,0,7);g.fill();
+    if(heading!=null){const h=heading*Math.PI/180;g.strokeStyle='#ff5a5a';g.beginPath();g.moveTo(X,Y);g.lineTo(X+22*Math.sin(h),Y-22*Math.cos(h));g.stroke()}
+  }
+}
+
+function onOrient(e){
+  if(e.webkitCompassHeading!=null)heading=e.webkitCompassHeading;
+  else if(e.absolute&&e.alpha!=null)heading=(360-e.alpha)%360;
+}
+function onMotion(e){
+  const a=e.accelerationIncludingGravity;if(!a||a.x==null)return;
+  motionOK=true;const m=Math.hypot(a.x,a.y,a.z);
+  g0=.98*g0+.02*m;shake=.95*shake+.05*Math.abs(m-g0);
+}
+$('go').onclick=async()=>{
+  if(started)return;started=true;
+  for(const E of[window.DeviceOrientationEvent,window.DeviceMotionEvent])
+    if(E&&E.requestPermission){try{await E.requestPermission()}catch(e){}}
+  addEventListener('deviceorientationabsolute',onOrient);
+  addEventListener('deviceorientation',onOrient);
+  addEventListener('devicemotion',onMotion);
+  try{await navigator.wakeLock.request('screen')}catch(e){}
+  navigator.geolocation.watchPosition(onFix,e=>status('تعذر تحديد الموقع: '+(e.code==1?'وافق على إذن الموقع':'تأكد من تشغيل GPS')),{enableHighAccuracy:true,maximumAge:0,timeout:20000});
+  $('go').textContent='يعمل';status('جاري البحث عن الأقمار…');
+};
+$('add').onclick=()=>{
+  if(closed){status('القياس منتهي، اضغط «جديد»');return}
+  sampling=[];$('add').disabled=true;let n=10;
+  const tick=setInterval(()=>{
+    if(--n>0){$('add').textContent='اثبت… '+n;return}
+    clearInterval(tick);$('add').textContent='إضافة نقطة';$('add').disabled=false;
+    const w=sampling.reduce((s,p)=>s+p.w,0);
+    if(!w){status('لم تصل قراءة جيدة، حاول مرة أخرى');sampling=null;return}
+    const p={x:sampling.reduce((s,p)=>s+p.x*p.w,0)/w,y:sampling.reduce((s,p)=>s+p.y*p.w,0)/w};
+    sampling=null;pts.push(p);me={...p};kal={...p,P:acc*acc,t:Date.now()};save();info();draw();
+  },1000);
+};
+$('end').onclick=()=>{if(pts.length<3){status('تحتاج 3 نقاط على الأقل لحساب المساحة');return}closed=true;save();info();draw()};
+$('undo').onclick=()=>{if(closed)closed=false;else pts.pop();save();info();draw()};
+$('new').onclick=function(){
+  if(this.textContent=='جديد'){this.textContent='تأكيد المسح';setTimeout(()=>this.textContent='جديد',3000);return}
+  this.textContent='جديد';pts=[];closed=false;target=null;save();info();draw();
+};
+$('stake').onclick=()=>{
+  if(target){target=null;info();draw();return}
+  if(!origin){status('شغّل الموقع أولاً');return}
+  const v=prompt('اكتب رقم نقطة محفوظة، أو إحداثي: خط العرض, خط الطول');
+  if(!v)return;
+  const a=v.split(/[,،\s]+/).filter(Boolean).map(Number);
+  if(a.length==1&&pts[a[0]-1])target=pts[a[0]-1];
+  else if(a.length==2&&Math.abs(a[0])<=90&&Math.abs(a[1])<=180)target=toXY(a[0],a[1]);
+  else{status('رقم أو إحداثي غير صحيح');return}
+  info();draw();
+};
+$('csv').onclick=()=>{
+  if(!pts.length){status('لا توجد نقاط للحفظ');return}
+  const rows='point,lat,lon,x_m,y_m\n'+pts.map((p,i)=>{const l=toLL(p);return[i+1,l.lat.toFixed(8),l.lon.toFixed(8),p.x.toFixed(3),p.y.toFixed(3)]}).join('\n');
+  const a=document.createElement('a');a.href=URL.createObjectURL(new Blob([rows],{type:'text/csv'}));a.download='points.csv';a.click();
+};
+$('follow').onclick=()=>{follow=true;if(me)view={...me};else if(pts[0])view={...pts[0]};draw()};
+const zoom=f=>{scale=Math.min(200,Math.max(.2,scale*f));draw()};
+$('zi').onclick=()=>zoom(1.5);$('zo').onclick=()=>zoom(1/1.5);
+const touches=new Map();
+cv.onpointerdown=e=>{cv.setPointerCapture(e.pointerId);touches.set(e.pointerId,[e.clientX,e.clientY])};
+cv.onpointerup=cv.onpointercancel=e=>touches.delete(e.pointerId);
+cv.onpointermove=e=>{
+  const o=touches.get(e.pointerId);if(!o)return;
+  const other=[...touches].find(t=>t[0]!=e.pointerId);
+  if(other){const q=other[1],was=Math.hypot(o[0]-q[0],o[1]-q[1]);if(was)zoom(Math.hypot(e.clientX-q[0],e.clientY-q[1])/was)}
+  else{follow=false;view.x-=(e.clientX-o[0])/scale;view.y+=(e.clientY-o[1])/scale;draw()}
+  touches.set(e.pointerId,[e.clientX,e.clientY]);
+};
+onresize=draw;if(pts[0])view={...pts[0]};info();draw();
+</script>
+</body>
+</html>
